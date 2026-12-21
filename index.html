@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connect</title>
+<style>
+:root{color-scheme:light;--bg:#eef3f1;--card:#fff;--ink:#132a26;--line:#cfdcd8;--main:#0b6e63;--mine:#d3f1e4}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0e1917;--card:#162522;--ink:#e6f1ee;--line:#2c423d;--main:#2b9c8c;--mine:#1e4a40}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Hind Siliguri",system-ui,sans-serif}
+main{max-width:460px;margin:auto;height:100dvh;background:var(--card);display:flex;flex-direction:column}
+section{flex:1;min-height:0;display:flex;flex-direction:column;gap:12px;padding:16px}
+[hidden]{display:none!important}
+input,button{font:inherit;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{background:var(--main);border-color:var(--main);color:#fff;cursor:pointer}
+button:disabled{opacity:.5}
+form{display:flex;gap:8px}
+form input{flex:1;min-width:0}
+.col{flex-direction:column}
+.list{flex:1;overflow:auto;display:flex;flex-direction:column;gap:6px}
+.row{text-align:left;background:var(--card);color:var(--ink);border-color:var(--line)}
+.msg{max-width:80%;padding:8px 12px;border-radius:12px;background:var(--bg);align-self:flex-start;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.me{align-self:flex-end;background:var(--mine)}
+#err{padding:0 16px;color:#d9534f}
+header{display:flex;gap:10px;align-items:center;justify-content:space-between}
+h1,h2{margin:0}
+</style>
+</head>
+<body>
+<main>
+<section id="login">
+  <h1>Connect</h1>
+  <form id="phoneForm" class="col">
+    <label for="phone">মোবাইল নাম্বার</label>
+    <input id="phone" type="tel" placeholder="01XXXXXXXXX" required>
+    <button id="sendBtn">OTP পাঠান</button>
+  </form>
+  <form id="otpForm" class="col" hidden>
+    <label for="otp">SMS-এ পাওয়া ৬ সংখ্যার OTP</label>
+    <input id="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+    <button>লগইন করুন</button>
+  </form>
+  <div id="captcha"></div>
+</section>
+
+<section id="setup" hidden>
+  <h2>ইউজার নেম বেছে নিন</h2>
+  <form id="nameForm" class="col">
+    <input id="uname" placeholder="যেমন: rahim_01" required>
+    <button>সেভ করুন</button>
+  </form>
+</section>
+
+<section id="home" hidden>
+  <header><h2 id="me"></h2><button id="logout">লগআউট</button></header>
+  <form id="searchForm">
+    <input id="query" placeholder="মোবাইল নাম্বার বা ইউজার নেম" required>
+    <button>খুঁজুন</button>
+  </form>
+  <div id="chats" class="list"></div>
+</section>
+
+<section id="chat" hidden>
+  <header><button id="back">ফিরে যান</button><h2 id="peer"></h2></header>
+  <div id="msgs" class="list"></div>
+  <form id="msgForm">
+    <input id="text" placeholder="মেসেজ লিখুন" maxlength="2000" autocomplete="off" required>
+    <button>পাঠান</button>
+  </form>
+</section>
+<p id="err" role="alert"></p>
+</main>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-app.js";
+import { getAuth, RecaptchaVerifier, signInWithPhoneNumber, onAuthStateChanged, signOut }
+  from "https://www.gstatic.com/firebasejs/12.4.0/firebase-auth.js";
+import { getFirestore, doc, getDoc, setDoc, addDoc, collection, query, where, orderBy,
+  limitToLast, onSnapshot, runTransaction, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/12.4.0/firebase-firestore.js";
+
+const app = initializeApp({
+  apiKey: "AIzaSyBi_C32dq0aBcr33uA-qgYeA_jpLfSI5A4",
+  authDomain: "connect-eea1d.firebaseapp.com",
+  projectId: "connect-eea1d",
+  storageBucket: "connect-eea1d.firebasestorage.app",
+  messagingSenderId: "928219600494",
+  appId: "1:928219600494:web:dae93eeb34e4d42b30787f"
+});
+const auth = getAuth(app), db = getFirestore(app);
+auth.languageCode = "bn";
+
+const $ = id => document.getElementById(id);
+const show = id => ["login","setup","home","chat"].forEach(s => $(s).hidden = s !== id);
+let confirmation, verifier, myName, chatId, stopChats, stopMsgs;
+
+// বাংলাদেশি 01XXXXXXXXX -> +8801XXXXXXXXX
+const toPhone = v => {
+  const n = v.replace(/[\s-]/g, "");
+  if (/^01\d{9}$/.test(n)) return "+88" + n;
+  if (/^8801\d{9}$/.test(n)) return "+" + n;
+  return /^\+\d{8,15}$/.test(n) ? n : null;
+};
+
+// সব ফর্মের জন্য একই error ও loading ব্যবস্থা
+const onSubmit = (id, fn) => $(id).addEventListener("submit", async e => {
+  e.preventDefault();
+  const btn = $(id).querySelector("button");
+  btn.disabled = true; $("err").textContent = "";
+  try { await fn(); }
+  catch (x) { $("err").textContent = x.code ? "সমস্যা হয়েছে: " + x.code : x.message; }
+  btn.disabled = false;
+});
+
+onSubmit("phoneForm", async () => {
+  const phone = toPhone($("phone").value);
+  if (!phone) throw new Error("সঠিক মোবাইল নাম্বার দিন।");
+  verifier ??= new RecaptchaVerifier(auth, "captcha", { size: "invisible" });
+  try { confirmation = await signInWithPhoneNumber(auth, phone, verifier); }
+  catch (x) { verifier.clear(); verifier = null; $("captcha").innerHTML = ""; throw x; }
+  $("otpForm").hidden = false;
+});
+
+onSubmit("otpForm", () => confirmation.confirm($("otp").value.trim()));
+
+onAuthStateChanged(auth, async user => {
+  stopChats?.(); stopMsgs?.();
+  $("chats").innerHTML = $("msgs").innerHTML = "";
+  if (!user) return show("login");
+  try {
+    const snap = await getDoc(doc(db, "users", user.uid));
+    if (!snap.exists()) return show("setup");
+    openHome(snap.data().username);
+  } catch (x) { $("err").textContent = "ডেটা লোড হয়নি: " + x.code; }
+});
+
+onSubmit("nameForm", async () => {
+  const name = $("uname").value.trim().toLowerCase();
+  if (!/^[a-z][a-z0-9_]{2,19}$/.test(name))
+    throw new Error("৩–২০টি ইংরেজি অক্ষর, সংখ্যা বা _ দিন, শুরুতে অক্ষর।");
+  const { uid, phoneNumber } = auth.currentUser;
+  await runTransaction(db, async t => {
+    const ref = doc(db, "usernames", name);
+    if ((await t.get(ref)).exists()) throw new Error("এই ইউজার নেম আগে থেকেই আছে।");
+    t.set(ref, { uid });
+    t.set(doc(db, "users", uid), { username: name });
+    t.set(doc(db, "phones", phoneNumber), { uid });
+  });
+  openHome(name);
+});
+
+const nameOf = async uid => (await getDoc(doc(db, "users", uid))).data()?.username ?? "অজানা";
+
+function openHome(name) {
+  myName = name;
+  $("me").textContent = "@" + name;
+  show("home");
+  const uid = auth.currentUser.uid;
+  stopChats?.();
+  stopChats = onSnapshot(query(collection(db, "chats"), where("members", "array-contains", uid)), async snap => {
+    const list = snap.docs.map(d => d.data()).filter(c => c.last)
+      .sort((a, b) => (b.updatedAt?.seconds ?? 9e12) - (a.updatedAt?.seconds ?? 9e12));
+    const rows = await Promise.all(list.map(async c => {
+      const other = c.members.find(m => m !== uid) ?? uid;
+      const who = await nameOf(other);
+      const b = document.createElement("button");
+      b.className = "row";
+      b.textContent = "@" + who + ": " + c.last;
+      b.onclick = () => openChat(other, who).catch(x => $("err").textContent = x.code);
+      return b;
+    }));
+    $("chats").replaceChildren(...rows);
+  }, x => $("err").textContent = x.code);
+}
+
+onSubmit("searchForm", async () => {
+  const value = $("query").value.trim().toLowerCase().replace(/^@/, "");
+  const phone = toPhone(value);
+  if (!phone && !/^[a-z][a-z0-9_]{2,19}$/.test(value)) throw new Error("সঠিক নাম্বার বা ইউজার নেম দিন।");
+  const found = await getDoc(doc(db, phone ? "phones" : "usernames", phone ?? value));
+  if (!found.exists()) throw new Error("এই তথ্য দিয়ে কোনো অ্যাকাউন্ট নেই।");
+  const other = found.data().uid;
+  if (other === auth.currentUser.uid) throw new Error("এটি আপনার নিজের অ্যাকাউন্ট।");
+  await openChat(other, await nameOf(other));
+});
+
+async function openChat(other, who) {
+  const members = [auth.currentUser.uid, other].sort();
+  chatId = members.join("_");
+  await setDoc(doc(db, "chats", chatId), { members }, { merge: true });
+  $("peer").textContent = "@" + who;
+  $("msgs").innerHTML = "";
+  show("chat");
+  stopMsgs?.();
+  const q = query(collection(db, "chats", chatId, "messages"), orderBy("at"), limitToLast(100));
+  stopMsgs = onSnapshot(q, snap => {
+    $("msgs").replaceChildren(...snap.docs.map(d => {
+      const el = document.createElement("div");
+      el.className = "msg" + (d.data().from === auth.currentUser.uid ? " me" : "");
+      el.textContent = d.data().text;
+      return el;
+    }));
+    $("msgs").scrollTop = $("msgs").scrollHeight;
+  }, x => $("err").textContent = x.code);
+}
+
+$("msgForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const text = $("text").value.trim(), id = chatId;
+  if (!text) return;
+  $("text").value = ""; $("err").textContent = "";
+  try {
+    await addDoc(collection(db, "chats", id, "messages"), { from: auth.currentUser.uid, text, at: serverTimestamp() });
+    await setDoc(doc(db, "chats", id), { last: text.slice(0, 60), updatedAt: serverTimestamp() }, { merge: true });
+  } catch (x) { $("err").textContent = "মেসেজ যায়নি: " + x.code; $("text").value = text; }
+});
+
+$("back").onclick = () => { stopMsgs?.(); show("home"); };
+$("logout").onclick = () => { signOut(auth); $("otpForm").hidden = true; $("otp").value = ""; };
+</script>
+</body>
+</html>
